@@ -4,7 +4,8 @@
   "description": "WhatsApp Bot for UNPRG EPG using Baileys (No-Browser Edition)",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "replay-pending": "node scripts/replay-pending.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "6.7.23",

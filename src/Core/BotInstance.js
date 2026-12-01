@@ -3,6 +3,7 @@ const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const fs = require('fs');
 const MessageStack = require('./MessageStack');
+const PendingMessageQueue = require('./PendingMessageQueue');
 const path = require('path');
 
 class BotInstance {
@@ -17,6 +18,10 @@ class BotInstance {
         this.mutedUsers = new Map();
         this.lidToJidMap = new Map();  // Mapa LID -> JID real (@s.whatsapp.net)
         this.pendingReplies = new Map(); // Mensajes pendientes de ACK para retry
+        this.pendingMessageQueue = new PendingMessageQueue(sessionId);
+        this.historyUnreadRemaining = new Map();
+        this.isConnected = false;
+        this.isReplayingPending = false;
         this.lidMapFile = path.join(__dirname, `../../lid-map-${sessionId}.json`);
         this._loadMutedUsers();
         this._loadLidMap();
@@ -193,11 +198,12 @@ class BotInstance {
         });
 
         // Capturar historial de mensajes (sync inicial)
-        this.sock.ev.on('messaging-history.set', ({ contacts }) => {
+        this.sock.ev.on('messaging-history.set', ({ contacts, chats, messages, isLatest }) => {
             if (contacts && contacts.length) {
                 console.log(`📇 [${this.sessionId}] messaging-history.set: ${contacts.length} contactos`);
                 this._updateLidMapFromContacts(contacts);
             }
+            this._queueUnreadHistoryMessages(chats || [], messages || [], isLatest === true);
         });
 
         // === RETRY: Detectar error 463 en ACK y reintentar ===
@@ -245,6 +251,7 @@ class BotInstance {
             }
 
             if (connection === 'close') {
+                this.isConnected = false;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`Conexión cerrada para la sesión ${this.sessionId}. Código: ${statusCode}. ¿Reconectando?: ${shouldReconnect}`);
@@ -264,6 +271,7 @@ class BotInstance {
                     this.initialize();
                 }
             } else if (connection === 'open') {
+                this.isConnected = true;
                 console.log(`¡Bot conectado via Baileys para el número ${this.number}!`);
             }
         });
@@ -299,7 +307,65 @@ class BotInstance {
     }
 
     async _handleMessages(m) {
-        const msg = m.messages[0];
+        for (const msg of m.messages || []) {
+            await this._handleMessage(msg, m.type);
+        }
+    }
+
+    _queueUnreadHistoryMessages(chats, messages, isLatest) {
+        for (const chat of chats) {
+            if (chat.id && !this.historyUnreadRemaining.has(chat.id)) {
+                this.historyUnreadRemaining.set(chat.id, Number(chat.unreadCount) || 0);
+            }
+        }
+
+        const lastOutgoingByChat = new Map();
+        for (const message of messages) {
+            const chatId = message.key?.remoteJid;
+            if (!chatId || !message.key?.fromMe) continue;
+            const timestamp = Number(message.messageTimestamp) || 0;
+            if (timestamp > (lastOutgoingByChat.get(chatId) || 0)) {
+                lastOutgoingByChat.set(chatId, timestamp);
+            }
+        }
+
+        // Baileys entrega lotes de historial en orden cronológico inverso.
+        // unreadCount limita la cola a mensajes no leídos, evitando contestar
+        // conversaciones antiguas ya vistas.
+        for (const message of messages) {
+            const chatId = message.key?.remoteJid;
+            if (!chatId || message.key?.fromMe || chatId.includes('@g.us') || chatId === 'status@broadcast') continue;
+
+            const unread = this.historyUnreadRemaining.get(chatId) || 0;
+            if (unread <= 0) continue;
+            this.historyUnreadRemaining.set(chatId, unread - 1);
+
+            const timestamp = Number(message.messageTimestamp) || 0;
+            if (!timestamp || timestamp >= this.botStartTime || timestamp <= (lastOutgoingByChat.get(chatId) || 0)) continue;
+
+            const body = message.message?.conversation || message.message?.extendedTextMessage?.text;
+            if (!body) continue;
+
+            const cleanId = this._getCleanId(chatId);
+            const mutedUntil = this.mutedUsers.get(cleanId);
+            if (mutedUntil && Date.now() < Number(mutedUntil)) continue;
+
+            const messageId = message.key?.id || `${chatId}:${timestamp}:${body}`;
+            if (this.pendingMessageQueue.add({
+                id: `${chatId}:${messageId}`,
+                chatId,
+                cleanId,
+                text: body,
+                timestamp
+            })) {
+                console.log(`📥 Mensaje no leído del historial guardado para responder luego (${cleanId}).`);
+            }
+        }
+
+        if (isLatest) this.historyUnreadRemaining.clear();
+    }
+
+    async _handleMessage(msg, upsertType) {
         if (!msg.message) return;
 
         const chatId = msg.key?.remoteJid;
@@ -328,6 +394,14 @@ class BotInstance {
             const isBotMessage = body.includes('🤖') || body.includes('⏳') || body.includes('❌');
             if (isBotMessage) {
                 return;
+            }
+
+            const manualReplyTimestamp = Number(msg.messageTimestamp) || 0;
+            if (manualReplyTimestamp > 0) {
+                const cleared = this.pendingMessageQueue.removeBeforeTimestamp(chatId, manualReplyTimestamp);
+                if (cleared > 0) {
+                    console.log(`🧹 ${cleared} mensaje(s) pendiente(s) retirado(s): ya hubo respuesta manual en ${cleanId}.`);
+                }
             }
 
             // Si TÚ respondes algo manual, activamos o desactivamos el mando humano
@@ -393,6 +467,34 @@ class BotInstance {
             return; // Terminar procesamiento, no pasarlo a la IA ni encolarlo
         }
 
+        // Guardar mensajes recibidos durante la desconexión para responderlos
+        // bajo demanda, usando la sesión de WhatsApp que ya está conectada.
+        const timestamp = Number(msg.messageTimestamp) || 0;
+        if (timestamp > 0 && timestamp < this.botStartTime) {
+            // `append` puede contener historial antiguo ya visto; solo encolar
+            // notificaciones nuevas entregadas mientras el bot estaba apagado.
+            if (upsertType !== 'notify') return;
+
+            const mutedUntil = this.mutedUsers.get(cleanId);
+            if (mutedUntil && now < Number(mutedUntil)) {
+                console.log(`⏭️ Mensaje histórico de ${cleanId} omitido: atención humana activa.`);
+                return;
+            }
+
+            const messageId = msg.key?.id || `${chatId}:${timestamp}:${body}`;
+            const wasAdded = this.pendingMessageQueue.add({
+                id: `${chatId}:${messageId}`,
+                chatId,
+                cleanId,
+                text: body,
+                timestamp
+            });
+            if (wasAdded) {
+                console.log(`📥 Mensaje anterior al arranque guardado para responder luego (${cleanId}).`);
+            }
+            return;
+        }
+
         // 2. Verificar si el usuario está silenciado
         if (this.mutedUsers.has(cleanId)) {
             const expiry = this.mutedUsers.get(cleanId);
@@ -409,16 +511,79 @@ class BotInstance {
             }
         }
 
-        // 3. Ignorar mensajes recibidos ANTES de que el bot arrancara
-        const timestamp = msg.messageTimestamp;
-        if (timestamp < this.botStartTime) return;
-
         // Feedback visual: escribiendo
         await this.sock.sendPresenceUpdate('composing', chatId);
 
         await this.messageStack.add(chatId, body, async (fullContent) => {
             await this._processAndReply(msg, chatId, cleanId, fullContent);
         });
+    }
+
+    async replayPendingMessages({ dryRun = false } = {}) {
+        const pending = this.pendingMessageQueue.list();
+        if (dryRun) {
+            return { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
+        }
+
+        if (!this.isConnected || !this.sock) {
+            return { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: pending.length, error: 'Sesión de WhatsApp desconectada.' };
+        }
+
+        if (this.isReplayingPending) {
+            return { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: pending.length, error: 'Ya hay una recuperación en curso.' };
+        }
+
+        this.isReplayingPending = true;
+        const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
+
+        try {
+            for (const item of pending) {
+                const mutedUntil = this.mutedUsers.get(item.cleanId);
+                if (mutedUntil && Date.now() < Number(mutedUntil)) {
+                    result.skipped++;
+                    continue;
+                }
+
+                try {
+                    const replyData = await this.apiService.sendMessage(item.text, item.cleanId);
+                    if (!replyData) {
+                        result.failed++;
+                        console.error(`❌ No se pudo generar respuesta para pendiente ${item.id}; se conserva en cola.`);
+                        continue;
+                    }
+
+                    const reply = replyData.reply?.trim();
+                    if (!reply) {
+                        this.pendingMessageQueue.remove(item.id);
+                        result.skipped++;
+                        console.log(`😶 Pendiente ${item.id} omitido: la API devolvió respuesta vacía.`);
+                        continue;
+                    }
+
+                    const destination = this._resolveJidForSending(item.chatId);
+                    const formattedReply = reply.replace(/\*\*/g, '*');
+                    await this.sock.sendMessage(destination, { text: formattedReply });
+                    this.pendingMessageQueue.remove(item.id);
+                    result.sent++;
+
+                    if (replyData.handover) {
+                        this.mutedUsers.set(item.cleanId, Date.now() + (24 * 60 * 60 * 1000));
+                        this._saveMutedUsers();
+                    }
+
+                    console.log(`✅ Respuesta pendiente enviada a ${item.cleanId}.`);
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                } catch (error) {
+                    result.failed++;
+                    console.error(`❌ No se pudo responder el pendiente ${item.id}; se conserva en cola:`, error.message);
+                }
+            }
+        } finally {
+            this.isReplayingPending = false;
+        }
+
+        result.remaining = this.pendingMessageQueue.list().length;
+        return result;
     }
 
     async _processAndReply(originalMsg, chatId, cleanId, content) {
