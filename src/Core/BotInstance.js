@@ -792,7 +792,21 @@ class BotInstance {
         });
     }
 
-    async replayPendingMessages({ dryRun = false, limit, connectionDeadline } = {}) {
+    _tracePendingRequest(requestId, stage) {
+        if (!requestId) return;
+        let virtualMemory = '';
+        try {
+            const status = fs.readFileSync('/proc/self/status', 'utf8');
+            const peak = /^VmPeak:\s+(\d+) kB/m.exec(status)?.[1];
+            if (peak) virtualMemory = `, pico virtual=${peak} KiB`;
+        } catch {
+            // /proc is only available on some platforms.
+        }
+        const rss = Math.round(process.memoryUsage.rss() / (1024 * 1024));
+        console.log(`[replay-pending ${requestId.slice(0, 8)} ${this.sessionId}] ${stage} (PID=${process.pid}, RAM=${rss} MiB${virtualMemory}).`);
+    }
+
+    async replayPendingMessages({ dryRun = false, limit, connectionDeadline, requestId } = {}) {
         const listPending = () => this.pendingMessageQueue.list().filter(item => this.historyRecoveryMode === null || item.unreadRecovery === true);
         const pending = listPending();
         const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
@@ -860,7 +874,9 @@ class BotInstance {
                     const apiIdentifier = item.unreadRecovery && destination.endsWith('@lid')
                         ? `lid:${destination.split('@')[0]}`
                         : item.cleanId;
+                    this._tracePendingRequest(requestId, 'Solicitando respuesta a la API');
                     const replyData = await this.apiService.sendMessage(item.text, apiIdentifier);
+                    this._tracePendingRequest(requestId, 'Terminó la consulta a la API');
                     if (!replyData) {
                         result.failed++;
                         console.error(`❌ No se pudo generar respuesta para pendiente ${item.id}; se conserva en cola.`);
@@ -886,7 +902,9 @@ class BotInstance {
 
                     const formattedReply = reply.replace(/\*\*/g, '*');
                     attemptedSend = true;
+                    this._tracePendingRequest(requestId, 'Iniciando el envío a WhatsApp');
                     const sentMessage = await this.sock.sendMessage(destination, { text: formattedReply });
+                    this._tracePendingRequest(requestId, 'Baileys devolvió el resultado del intento');
                     if (item.unreadRecovery && !sentMessage?.key?.id) {
                         throw new Error('Baileys no devolvió el identificador del mensaje enviado.');
                     }

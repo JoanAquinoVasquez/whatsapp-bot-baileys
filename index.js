@@ -26,9 +26,11 @@ const apiService = new ApiService(process.env.BACKEND_URL, process.env.CHATBOT_T
 const botInstances = new Map();
 const controlDir = path.join(__dirname, '.bot-control');
 const requestDir = path.join(controlDir, 'requests');
+const claimDir = path.join(controlDir, 'claims');
 const responseDir = path.join(controlDir, 'responses');
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 fs.mkdirSync(requestDir, { recursive: true });
+fs.mkdirSync(claimDir, { recursive: true });
 fs.mkdirSync(responseDir, { recursive: true });
 
 console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...');
@@ -55,23 +57,29 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                 try {
                     request = JSON.parse(fs.readFileSync(requestPath, 'utf8'));
                 } catch (error) {
-                    console.error(`Solicitud de control inválida (${file}):`, error.message);
+                    if (error.code !== 'ENOENT') {
+                        console.error(`Solicitud de control inválida (${file}):`, error.message);
+                        fs.rmSync(requestPath, { force: true });
+                    }
+                    continue;
+                }
+
+                const waitConnected = request?.command === 'replay-pending-when-connected';
+                if (request?.id !== file.slice(0, -5) || (!waitConnected && request.command !== 'replay-pending')) {
                     fs.rmSync(requestPath, { force: true });
                     continue;
                 }
 
-                // Consume the request before doing anything that can send a message.
-                // A restarted process must not execute this same request again.
+                // Move the request out of the inbox before doing any work. Keep the
+                // worker PID and phase visible to the original CLI if PM2 restarts.
+                let claimPath = path.join(claimDir, `${request.id}.${process.pid}.waiting.json`);
                 try {
-                    fs.unlinkSync(requestPath);
+                    fs.renameSync(requestPath, claimPath);
                 } catch (error) {
                     if (error.code === 'ENOENT') continue;
                     throw error;
                 }
 
-                if (request?.id !== file.slice(0, -5)) continue;
-                const waitConnected = request.command === 'replay-pending-when-connected';
-                if (!waitConnected && request.command !== 'replay-pending') continue;
                 const createdAt = Date.parse(request.createdAt);
                 const seconds = request.waitConnectedSeconds;
                 const validWait = Number.isFinite(createdAt) && Number.isInteger(seconds) && seconds >= 1 && seconds <= 120;
@@ -88,11 +96,17 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                 }
 
                 const disconnectedBots = allBots.filter(bot => !bot.isConnected);
+                if (request.dryRun !== true && activeBots.length) {
+                    const dispatchPath = path.join(claimDir, `${request.id}.${process.pid}.sending.json`);
+                    fs.renameSync(claimPath, dispatchPath);
+                    claimPath = dispatchPath;
+                }
                 const sessions = await Promise.all(
                     activeBots.map(bot => bot.replayPendingMessages({
                         dryRun: request.dryRun === true,
                         limit: request.limit,
-                        connectionDeadline
+                        connectionDeadline,
+                        requestId: waitConnected && request.dryRun !== true ? request.id : undefined
                     }))
                 );
                 const responsePath = path.join(responseDir, `${request.id}.json`);
@@ -106,6 +120,7 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                     lastDisconnects: waitConnected ? disconnectedBots.map(bot => bot.lastConnectionClose).filter(Boolean) : undefined
                 }));
                 fs.renameSync(tempPath, responsePath);
+                fs.rmSync(claimPath, { force: true });
             }
         } catch (error) {
             console.error('Error procesando la solicitud para mensajes pendientes:', error.message);
