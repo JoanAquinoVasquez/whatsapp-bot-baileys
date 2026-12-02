@@ -29,12 +29,18 @@ async function main() {
             fs.unlinkSync(responsePath);
 
             console.log(dryRun ? 'Mensajes pendientes detectados:' : 'Resultado del envío:');
+            if (!(response.sessions || []).length) {
+                console.log('No hay sesiones conectadas para procesar.');
+            }
             for (const session of response.sessions || []) {
                 console.log(
                     `${session.sessionId}: pendientes=${session.pending}, enviados=${session.sent}, ` +
                     `omitidos=${session.skipped}, fallidos=${session.failed}, restantes=${session.remaining ?? session.pending}`
                 );
                 if (session.error) console.error(`  ${session.error}`);
+            }
+            if ((response.disconnectedSessions || []).length) {
+                console.log(`Sesiones desconectadas omitidas: ${response.disconnectedSessions.join(', ')}`);
             }
             return;
         }

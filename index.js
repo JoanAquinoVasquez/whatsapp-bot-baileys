@@ -60,12 +60,19 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                     continue;
                 }
 
+                const allBots = [...botInstances.values()];
+                const activeBots = allBots.filter(bot => bot.isConnected);
                 const sessions = await Promise.all(
-                    [...botInstances.values()].map(bot => bot.replayPendingMessages({ dryRun: request.dryRun === true }))
+                    activeBots.map(bot => bot.replayPendingMessages({ dryRun: request.dryRun === true }))
                 );
                 const responsePath = path.join(responseDir, `${request.id}.json`);
                 const tempPath = `${responsePath}.${process.pid}.tmp`;
-                fs.writeFileSync(tempPath, JSON.stringify({ id: request.id, dryRun: request.dryRun === true, sessions }));
+                fs.writeFileSync(tempPath, JSON.stringify({
+                    id: request.id,
+                    dryRun: request.dryRun === true,
+                    sessions,
+                    disconnectedSessions: allBots.filter(bot => !bot.isConnected).map(bot => bot.sessionId)
+                }));
                 fs.renameSync(tempPath, responsePath);
                 fs.unlinkSync(requestPath);
             }
