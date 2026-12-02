@@ -22,7 +22,11 @@ BAILEYS_FULL_HISTORY=true
 PENDING_HISTORY_SINCE=2026-09-01
 ```
 
-La solicitud de historial completo se envía durante la vinculación. Reiniciar PM2 con una sesión ya vinculada no garantiza que WhatsApp reenvíe el historial. Si necesitas una vinculación nueva para la prueba, coordina el cambio desde **Dispositivos vinculados** en WhatsApp y ten listo el teléfono antes de desvincular la sesión actual.
+La solicitud de historial completo se envía durante la vinculación. Para probarla con una vinculación nueva, detén PM2 y mueve `sessions/session-1` a `sessions/session-1.backup-historial` antes de volver a arrancar. Comprueba que la carpeta de destino esté libre y conserva el dispositivo original en la lista de **Dispositivos vinculados**. Si hay un cupo libre, escanea el QR nuevo como dispositivo adicional. Durante el cambio el bot se detiene hasta que se conecta el nuevo dispositivo.
+
+Sube la versión de `BotInstance.js` que usa Ubuntu Desktop antes de repetir la prueba. El perfil de macOS Desktop coincidió con el cierre `428` antes de emitir el QR. Ubuntu sigue solicitando el historial completo durante el registro. La cantidad de historial disponible se confirma después de vincular.
+
+Si necesitas volver a la sesión original, detén PM2, mueve la carpeta nueva de sesión a otro nombre y devuelve `sessions/session-1.backup-historial` a `sessions/session-1`. Arranca con el historial completo desactivado. La cola está fuera del directorio de credenciales.
 
 El envío de pendientes queda bloqueado en este modo hasta que Baileys reciba un lote `FULL` al 100 %. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. WhatsApp puede entregar menos de tres meses de historial.
 

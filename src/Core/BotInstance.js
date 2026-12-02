@@ -191,7 +191,8 @@ class BotInstance {
             logger: pino({ level: 'warn' }),
             printQRInTerminal: false,
             auth: state,
-            browser: fullHistorySync ? Browsers.macOS('Desktop') : ["Ubuntu", "Chrome", "20.0.04"],
+            // Baileys 6.7.23 advertises WEB_BROWSER with Ubuntu, even for desktop history sync.
+            browser: fullHistorySync ? Browsers.ubuntu('Desktop') : ["Ubuntu", "Chrome", "20.0.04"],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             syncFullHistory: fullHistorySync
