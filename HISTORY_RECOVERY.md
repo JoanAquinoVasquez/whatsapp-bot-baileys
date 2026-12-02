@@ -6,11 +6,11 @@ El comando `replay-pending` solo responde mensajes que ya estén guardados en `p
 
 El modo de recuperación usa el conteo de mensajes no leídos que WhatsApp envía con cada chat. Dentro de ese conteo revisa hasta cinco mensajes entrantes recientes, agrupa los textos desde `PENDING_HISTORY_SINCE` hasta el arranque del bot y prepara una respuesta por chat si no hubo una salida posterior. Excluye grupos, estados, chats silenciados e identificadores sin número de teléfono resuelto. Una marca manual de «no leído» sin un conteo positivo no basta para preparar una respuesta.
 
-La fecha limita lo que se guarda, pero WhatsApp/Baileys puede transferir más historial durante la sincronización. El historial completo puede consumir mucha memoria y el servidor ya presentó errores de memoria, así que conviene hacerlo solo en `session-1` y vigilar los logs y la memoria.
+La fecha limita lo que se guarda. Usa el modo `recent` en este servidor para procesar los lotes recientes. En este modo se rechaza `FULL` antes de descargarlo. WhatsApp decide qué fechas incluye el lote reciente y puede entregar menos de tres meses.
 
 ## Despliegue normal
 
-Sube los archivos modificados al directorio del bot. El workflow de GitHub Actions del API no despliega ese directorio. Conserva el `.env` y `sessions/` del servidor y deja `BAILEYS_FULL_HISTORY` sin activar. Reinicia PM2 y comprueba en los logs que `session-1` vuelva a conectarse con sus credenciales actuales.
+Sube los archivos modificados al directorio del bot. El workflow de GitHub Actions del API no despliega ese directorio. Conserva el `.env` y `sessions/` del servidor. En modo normal deja `PENDING_HISTORY_MODE` vacío y `BAILEYS_FULL_HISTORY=false`. Reinicia PM2 y comprueba en los logs que `session-1` vuelva a conectarse con sus credenciales actuales.
 
 ## Prueba de recuperación
 
@@ -18,17 +18,18 @@ La sincronización en producción todavía requiere una prueba. Hazla en una ven
 
 ```env
 BAILEYS_SESSIONS=session-1
-BAILEYS_FULL_HISTORY=true
+BAILEYS_FULL_HISTORY=false
+PENDING_HISTORY_MODE=recent
 PENDING_HISTORY_SINCE=2026-09-01
 ```
 
-La solicitud de historial completo se envía durante la vinculación. Para probarla con una vinculación nueva, detén PM2 y mueve `sessions/session-1` a `sessions/session-1.backup-historial` antes de volver a arrancar. Comprueba que la carpeta de destino esté libre y conserva el dispositivo original en la lista de **Dispositivos vinculados**. Si hay un cupo libre, escanea el QR nuevo como dispositivo adicional. Durante el cambio el bot se detiene hasta que se conecta el nuevo dispositivo.
+Para recibir la sincronización inicial, detén PM2 y mueve `sessions/session-1` a un respaldo único antes de volver a arrancar. Comprueba que la carpeta de destino esté libre y conserva el dispositivo original en la lista de **Dispositivos vinculados**. Si hay un cupo libre, escanea el QR nuevo como dispositivo adicional. Durante el cambio el bot se detiene hasta que se conecta el nuevo dispositivo.
 
-Sube la versión de `BotInstance.js` que usa Ubuntu Desktop antes de repetir la prueba. El perfil de macOS Desktop coincidió con el cierre `428` antes de emitir el QR. Ubuntu sigue solicitando el historial completo durante el registro. La cantidad de historial disponible se confirma después de vincular.
+El modo `recent` prevalece si PM2 conserva `BAILEYS_FULL_HISTORY=true` de una prueba anterior. Si en otro servidor necesitas probar el historial completo, usa `PENDING_HISTORY_MODE=full`. El modo `full` usa el perfil Ubuntu Desktop. Su descarga puede consumir más memoria.
 
-Si necesitas volver a la sesión original, detén PM2, mueve la carpeta nueva de sesión a otro nombre y devuelve `sessions/session-1.backup-historial` a `sessions/session-1`. Arranca con el historial completo desactivado. La cola está fuera del directorio de credenciales.
+Si necesitas volver a la sesión original, detén PM2, mueve la carpeta nueva de sesión a otro nombre y devuelve el respaldo de esa prueba a `sessions/session-1`. Reinicia en modo normal. La cola está fuera del directorio de credenciales.
 
-El envío de pendientes queda bloqueado hasta que Baileys reciba un lote `FULL` al 100 % y pase un minuto sin más lotes ni mensajes antiguos. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. Las líneas `Lote de historial` muestran el rango de fechas y cuántos textos llegaron. Un conteo de cero pendientes por sí solo no confirma que WhatsApp haya enviado los tres meses de historial.
+El envío de pendientes queda bloqueado hasta que Baileys reciba `RECENT` al 100 % en modo reciente, o `FULL` al 100 % en modo completo, y pase un minuto sin más lotes ni mensajes antiguos. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. Las líneas `Lote de historial` muestran el rango de fechas y cuántos textos llegaron. Un conteo de cero pendientes por sí solo no confirma que WhatsApp haya enviado los tres meses de historial.
 
 ```bash
 npm run replay-pending -- --dry-run --limit=5
@@ -39,4 +40,4 @@ El primer comando muestra los conteos sin contactar a nadie. El segundo envía h
 
 ## Al terminar
 
-Desactiva `BAILEYS_FULL_HISTORY`, elimina `PENDING_HISTORY_SINCE` y restablece el valor habitual de `BAILEYS_SESSIONS`. Reinicia PM2. La cola ya guardada persiste después del reinicio.
+Reinicia PM2 con `PENDING_HISTORY_MODE=` y `PENDING_HISTORY_SINCE=` vacíos, `BAILEYS_FULL_HISTORY=false` y el valor habitual de `BAILEYS_SESSIONS`. La cola ya guardada persiste después del reinicio.

@@ -26,19 +26,22 @@ class BotInstance {
         this.historyUnreadCounts = new Map();
         this.historyReadChats = new Set();
         this.historyRecoveryReady = false;
-        this.historyRecoveryFullReceived = false;
+        this.historyRecoveryTargetReceived = false;
         this.historyRecoveryTimer = null;
+        const recoveryMode = process.env.PENDING_HISTORY_MODE || (process.env.BAILEYS_FULL_HISTORY === 'true' ? 'full' : null);
         const recoveryDate = process.env.PENDING_HISTORY_SINCE;
         const recoveryTimestamp = /^\d{4}-\d{2}-\d{2}$/.test(recoveryDate || '')
             ? Date.parse(`${recoveryDate}T00:00:00-05:00`)
             : NaN;
         const validRecoveryDate = Number.isFinite(recoveryTimestamp) &&
             new Date(recoveryTimestamp).toISOString().slice(0, 10) === recoveryDate;
-        this.historyRecoverySince = process.env.BAILEYS_FULL_HISTORY === 'true' && validRecoveryDate
-            ? Math.floor(recoveryTimestamp / 1000) : null;
-        if (process.env.BAILEYS_FULL_HISTORY === 'true' && this.historyRecoverySince === null) {
+        if (recoveryMode && recoveryMode !== 'full' && recoveryMode !== 'recent') {
+            console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_MODE debe ser recent o full.`);
+        } else if (recoveryMode && !validRecoveryDate) {
             console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_SINCE debe ser una fecha válida (AAAA-MM-DD).`);
         }
+        this.historyRecoveryMode = validRecoveryDate && (recoveryMode === 'recent' || recoveryMode === 'full') ? recoveryMode : null;
+        this.historyRecoverySince = this.historyRecoveryMode ? Math.floor(recoveryTimestamp / 1000) : null;
         this.isConnected = false;
         this.isReplayingPending = false;
         this.lidMapFile = path.join(__dirname, `../../lid-map-${sessionId}.json`);
@@ -193,7 +196,9 @@ class BotInstance {
         const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
         const { version } = await fetchLatestBaileysVersion();
 
-        const fullHistorySync = this.historyRecoverySince !== null && !this.historyRecoveryReady;
+        const fullHistorySync = this.historyRecoveryMode === 'full' && !this.historyRecoveryReady;
+        const historyTypes = proto.HistorySync.HistorySyncType;
+        const recoveryTarget = this.historyRecoveryMode === 'recent' ? historyTypes.RECENT : historyTypes.FULL;
         this.sock = makeWASocket({
             version,
             logger: pino({ level: 'warn' }),
@@ -203,7 +208,10 @@ class BotInstance {
             browser: fullHistorySync ? Browsers.ubuntu('Desktop') : ["Ubuntu", "Chrome", "20.0.04"],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
-            syncFullHistory: fullHistorySync
+            syncFullHistory: fullHistorySync,
+            // This runs before Baileys downloads or decompresses the batch.
+            shouldSyncHistoryMessage: ({ syncType }) => this.historyRecoveryMode !== 'recent' ||
+                syncType !== proto.Message.HistorySyncNotification.HistorySyncType.FULL
         });
 
         this.sock.ev.on('creds.update', saveCreds);
@@ -230,7 +238,7 @@ class BotInstance {
             }
             if (this.historyRecoverySince !== null) {
                 const historyMessages = messages || [];
-                const batchType = proto.HistorySync.HistorySyncType[syncType] ?? syncType ?? 'sin tipo';
+                const batchType = historyTypes[syncType] ?? syncType ?? 'sin tipo';
                 if (this.historyRecoveryReady) {
                     if (historyMessages.length) {
                         console.warn(`[${this.sessionId}] Historial recibido después del cierre: tipo=${batchType}, mensajes=${historyMessages.length}.`);
@@ -243,9 +251,9 @@ class BotInstance {
                 const date = timestamp => timestamp === null ? 'sin fecha' : new Date(timestamp * 1000).toISOString();
                 console.log(`[${this.sessionId}] Lote de historial: tipo=${batchType}, progreso=${progress ?? '-'}, chats=${chats?.length || 0}, chats con no leídos=${unreadChats}, mensajes=${historyMessages.length}, privados en el intervalo=${privateMessages}, textos recibidos=${inboundText}, desde=${date(oldest)}, hasta=${date(newest)}.`);
 
-                if (syncType === proto.HistorySync.HistorySyncType.FULL && progress === 100 && !this.historyRecoveryFullReceived) {
-                    this.historyRecoveryFullReceived = true;
-                    console.log(`[${this.sessionId}] Historial FULL al 100 %. Esperando los últimos mensajes de la sincronización.`);
+                if (syncType === recoveryTarget && progress === 100 && !this.historyRecoveryTargetReceived) {
+                    this.historyRecoveryTargetReceived = true;
+                    console.log(`[${this.sessionId}] Historial ${batchType} al 100 %. Esperando los últimos mensajes de la sincronización.`);
                 }
                 this._scheduleRecoveryHistoryFinish();
             } else {
@@ -498,7 +506,7 @@ class BotInstance {
     }
 
     _scheduleRecoveryHistoryFinish() {
-        if (!this.historyRecoveryFullReceived || this.historyRecoveryReady || !this.isConnected) return;
+        if (!this.historyRecoveryTargetReceived || this.historyRecoveryReady || !this.isConnected) return;
         clearTimeout(this.historyRecoveryTimer);
         this.historyRecoveryTimer = setTimeout(() => {
             try {
@@ -596,7 +604,7 @@ class BotInstance {
         this.historyRecoveryByChat.clear();
         this.historyUnreadCounts.clear();
         this.historyReadChats.clear();
-        console.log(`📥 Recuperación histórica completada para ${this.sessionId}: ${recovered.length} chat(s) pendientes desde ${process.env.PENDING_HISTORY_SINCE}. Chats sin número resuelto: ${unresolvedChats}.`);
+        console.log(`📥 Recuperación histórica completada para ${this.sessionId} (${this.historyRecoveryMode}): ${recovered.length} chat(s) pendientes desde ${process.env.PENDING_HISTORY_SINCE}. Chats sin número resuelto: ${unresolvedChats}.`);
         console.log(`[${this.sessionId}] Filtros del historial: ${noUnreadCount} sin no leídos confirmados, ${incompleteChats} sin los mensajes más recientes del chat, ${noRecoverableText} sin texto no leído en el intervalo, ${answeredChats} con salida posterior, ${mutedChats} silenciado(s).`);
     }
 
@@ -772,9 +780,9 @@ class BotInstance {
         const pending = listPending();
         const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
         if (this.historyRecoverySince !== null && !this.historyRecoveryReady) {
-            const reason = this.historyRecoveryFullReceived
+            const reason = this.historyRecoveryTargetReceived
                 ? 'Esperando el cierre de los últimos lotes.'
-                : 'Falta el lote FULL al 100 %.';
+                : `Falta el lote ${this.historyRecoveryMode === 'recent' ? 'RECENT' : 'FULL'} al 100 %.`;
             return { ...result, error: `Sincronización histórica en espera. ${reason}` };
         }
 
