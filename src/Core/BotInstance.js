@@ -93,16 +93,19 @@ class BotInstance {
     _updateLidMapFromContacts(contacts) {
         let newEntries = 0;
         for (const contact of contacts) {
-            const jid = contact.id || contact.jid;
-            const lid = contact.lid;
-            if (lid && jid && jid.includes('@s.whatsapp.net')) {
-                // Guardar mapeo completo (lid@lid -> jid@s.whatsapp.net)
-                this.lidToJidMap.set(lid, jid);
-                // Guardar también solo la parte numérica del LID
-                const lidNum = lid.split('@')[0].split(':')[0];
-                this.lidToJidMap.set(lidNum, jid);
-                newEntries++;
-            }
+            const addresses = new Set([contact.id, contact.jid, contact.pnJid, contact.lid, contact.lidJid]
+                .map(id => this._normalizePrivateJid(id)).filter(Boolean));
+            const lids = [...addresses].filter(id => id.endsWith('@lid'));
+            const numbers = [...addresses].filter(id => id.endsWith('@s.whatsapp.net'));
+            if (lids.length !== 1 || numbers.length !== 1) continue;
+
+            const [lid] = lids;
+            const [jid] = numbers;
+            const lidNum = lid.split('@')[0];
+            if (this.lidToJidMap.get(lid) === jid && this.lidToJidMap.get(lidNum) === jid) continue;
+            this.lidToJidMap.set(lid, jid);
+            this.lidToJidMap.set(lidNum, jid);
+            newEntries++;
         }
         if (newEntries > 0) {
             console.log(`📇 [${this.sessionId}] +${newEntries} mapeos LID->JID (Total: ${this.lidToJidMap.size})`);
@@ -230,6 +233,10 @@ class BotInstance {
             this._updateLidMapFromContacts(contacts);
         });
 
+        this.sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+            this._updateLidMapFromContacts([{ lid, jid }]);
+        });
+
         // Capturar historial de mensajes (sync inicial)
         this.sock.ev.on('messaging-history.set', ({ contacts, chats, messages, isLatest, syncType, progress }) => {
             if (contacts && contacts.length) {
@@ -237,6 +244,7 @@ class BotInstance {
                 this._updateLidMapFromContacts(contacts);
             }
             if (this.historyRecoverySince !== null) {
+                this._updateLidMapFromContacts(chats || []);
                 const historyMessages = messages || [];
                 const batchType = historyTypes[syncType] ?? syncType ?? 'sin tipo';
                 if (this.historyRecoveryReady) {
@@ -439,13 +447,20 @@ class BotInstance {
         if (isLatest) this.historyUnreadRemaining.clear();
     }
 
+    _normalizePrivateJid(jid) {
+        if (typeof jid !== 'string') return null;
+        const match = /^(\d+)(?:_\d+)?(?::\d+)?@(lid|s\.whatsapp\.net|c\.us)$/.exec(jid);
+        if (!match) return null;
+        return `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}`;
+    }
+
     _historyChatKey(chatId) {
-        const [user, domain] = chatId.split('@');
-        const number = user.split(':')[0];
-        if (domain === 'lid') {
-            return this.lidToJidMap.get(chatId) || this.lidToJidMap.get(number) || `${number}@lid`;
-        }
-        return domain === 's.whatsapp.net' || domain === 'c.us' ? `${number}@s.whatsapp.net` : chatId;
+        const jid = this._normalizePrivateJid(chatId);
+        if (!jid?.endsWith('@lid')) return jid || chatId;
+
+        const number = jid.split('@')[0];
+        const phone = this._normalizePrivateJid(this.lidToJidMap.get(jid) || this.lidToJidMap.get(number));
+        return phone?.endsWith('@s.whatsapp.net') ? phone : jid;
     }
 
     _latestHistoryMessages(messages) {
@@ -477,8 +492,8 @@ class BotInstance {
             stats.oldest = Math.min(stats.oldest ?? timestamp, timestamp);
             stats.newest = Math.max(stats.newest ?? timestamp, timestamp);
 
-            const chatId = message.key?.remoteJid;
-            if (timestamp < this.historyRecoverySince || !chatId || !/@(?:lid|c\.us|s\.whatsapp\.net)$/.test(chatId)) continue;
+            const chatId = this._normalizePrivateJid(message.key?.remoteJid);
+            if (timestamp < this.historyRecoverySince || !chatId) continue;
             if (timestamp < this.botStartTime) stats.privateMessages++;
 
             const outgoing = message.key.fromMe;
@@ -541,7 +556,7 @@ class BotInstance {
         }
         for (const chatId of this.historyReadChats) unreadCounts.set(chatKey(chatId), { count: 0, latest: 0 });
 
-        let unresolvedChats = 0;
+        let directLidChats = 0;
         let answeredChats = 0;
         let mutedChats = 0;
         let noUnreadCount = 0;
@@ -572,16 +587,12 @@ class BotInstance {
                 answeredChats++;
                 continue;
             }
-            if (chatId.endsWith('@lid')) {
-                unresolvedChats++;
-                continue;
-            }
-
             const cleanId = this._getCleanId(chatId);
             if (Date.now() < Number(this.mutedUsers.get(cleanId))) {
                 mutedChats++;
                 continue;
             }
+            if (chatId.endsWith('@lid')) directLidChats++;
 
             const [latest, ...older] = unanswered;
             let text = latest.text;
@@ -604,7 +615,7 @@ class BotInstance {
         this.historyRecoveryByChat.clear();
         this.historyUnreadCounts.clear();
         this.historyReadChats.clear();
-        console.log(`📥 Recuperación histórica completada para ${this.sessionId} (${this.historyRecoveryMode}): ${recovered.length} chat(s) pendientes desde ${process.env.PENDING_HISTORY_SINCE}. Chats sin número resuelto: ${unresolvedChats}.`);
+        console.log(`📥 Recuperación histórica completada para ${this.sessionId} (${this.historyRecoveryMode}): ${recovered.length} chat(s) pendientes desde ${process.env.PENDING_HISTORY_SINCE}. Chats con destino LID directo: ${directLidChats}.`);
         console.log(`[${this.sessionId}] Filtros del historial: ${noUnreadCount} sin no leídos confirmados, ${incompleteChats} sin los mensajes más recientes del chat, ${noRecoverableText} sin texto no leído en el intervalo, ${answeredChats} con salida posterior, ${mutedChats} silenciado(s).`);
     }
 
@@ -614,15 +625,15 @@ class BotInstance {
         const chatId = msg.key?.remoteJid;
         if (!chatId || chatId.includes('@g.us')) return;
 
-        // Intentar capturar el JID real alternativo si el mensaje viene de un LID
-        if (chatId.includes('@lid')) {
+        if (this._normalizePrivateJid(chatId)) {
             const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
-            if (altJid && altJid.includes('@s.whatsapp.net')) {
-                const lidNum = chatId.split('@')[0].split(':')[0];
-                this.lidToJidMap.set(chatId, altJid);
-                this.lidToJidMap.set(lidNum, altJid);
-                this._saveLidMap();
-                console.log(`📇 Mapeo capturado de msg.key: ${chatId} -> ${altJid}`);
+            if (!msg.key.fromMe || altJid) {
+                this._updateLidMapFromContacts([{
+                    id: chatId,
+                    jid: altJid,
+                    pnJid: msg.key.fromMe ? undefined : msg.key.senderPn,
+                    lid: msg.key.fromMe ? undefined : msg.key.senderLid
+                }]);
             }
         }
 
@@ -786,7 +797,18 @@ class BotInstance {
             return { ...result, error: `Sincronización histórica en espera. ${reason}` };
         }
 
-        const eligible = pending.filter(item => !(Date.now() < Number(this.mutedUsers.get(item.cleanId))));
+        const canSend = item => {
+            if (!item.unreadRecovery) return true;
+            const destination = this._normalizePrivateJid(item.chatId);
+            if (!destination) return false;
+            if (!destination.endsWith('@lid')) return true;
+            return this._normalizePrivateJid(this.sock?.user?.lid)?.endsWith('@lid') === true;
+        };
+        const routable = pending.filter(canSend);
+        if (routable.length < pending.length) {
+            result.error = `${pending.length - routable.length} pendiente(s) conservado(s): la sesión no tiene una ruta de envío LID disponible.`;
+        }
+        const eligible = routable.filter(item => !(Date.now() < Number(this.mutedUsers.get(item.cleanId))));
         const selected = Number.isSafeInteger(limit) && limit > 0 ? eligible.slice(0, limit) : eligible;
         if (dryRun) return { ...result, selected: selected.length };
 
@@ -808,20 +830,26 @@ class BotInstance {
                     break;
                 }
                 const mutedUntil = this.mutedUsers.get(item.cleanId);
-                if (Date.now() < Number(mutedUntil) || !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
+                if (!canSend(item) || Date.now() < Number(mutedUntil) || !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
                     result.skipped++;
                     continue;
                 }
 
                 try {
-                    const replyData = await this.apiService.sendMessage(item.text, item.cleanId);
+                    const destination = item.unreadRecovery
+                        ? this._normalizePrivateJid(item.chatId)
+                        : this._resolveJidForSending(item.chatId);
+                    const apiIdentifier = item.unreadRecovery && destination.endsWith('@lid')
+                        ? `lid:${destination.split('@')[0]}`
+                        : item.cleanId;
+                    const replyData = await this.apiService.sendMessage(item.text, apiIdentifier);
                     if (!replyData) {
                         result.failed++;
                         console.error(`❌ No se pudo generar respuesta para pendiente ${item.id}; se conserva en cola.`);
                         continue;
                     }
 
-                    if (Date.now() < Number(this.mutedUsers.get(item.cleanId)) ||
+                    if (!canSend(item) || Date.now() < Number(this.mutedUsers.get(item.cleanId)) ||
                         !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
                         result.skipped++;
                         continue;
@@ -839,9 +867,11 @@ class BotInstance {
                         continue;
                     }
 
-                    const destination = this._resolveJidForSending(item.chatId);
                     const formattedReply = reply.replace(/\*\*/g, '*');
-                    await this.sock.sendMessage(destination, { text: formattedReply });
+                    const sentMessage = await this.sock.sendMessage(destination, { text: formattedReply });
+                    if (item.unreadRecovery && !sentMessage?.key?.id) {
+                        throw new Error('Baileys no devolvió el identificador del mensaje enviado.');
+                    }
                     this.pendingMessageQueue.remove(item.id);
                     result.sent++;
 

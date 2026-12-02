@@ -4,7 +4,9 @@ El comando `replay-pending` solo responde mensajes que ya estén guardados en `p
 
 ## Alcance
 
-El modo de recuperación usa el conteo de mensajes no leídos que WhatsApp envía con cada chat. Dentro de ese conteo revisa hasta cinco mensajes entrantes recientes, agrupa los textos desde `PENDING_HISTORY_SINCE` hasta el arranque del bot y prepara una respuesta por chat si no hubo una salida posterior. Excluye grupos, estados, chats silenciados e identificadores sin número de teléfono resuelto. Una marca manual de «no leído» sin un conteo positivo no basta para preparar una respuesta.
+El modo de recuperación usa el conteo de mensajes no leídos que WhatsApp envía con cada chat. Dentro de ese conteo revisa hasta cinco mensajes entrantes recientes, agrupa los textos desde `PENDING_HISTORY_SINCE` hasta el arranque del bot y prepara una respuesta por chat si no hubo una salida posterior. Excluye grupos, estados y chats silenciados. Una marca manual de «no leído» sin un conteo positivo no basta para preparar una respuesta.
+
+Si WhatsApp identifica un chat solo con un LID, se conserva esa dirección para responder al mismo chat. La API lo registra con el prefijo `lid:`. Si la sesión vinculada todavía carece de su propio LID, ese chat queda en cola hasta que la sesión pueda enviarle una respuesta.
 
 La fecha limita lo que se guarda. Usa el modo `recent` en este servidor para procesar los lotes recientes. En este modo se rechaza `FULL` antes de descargarlo. WhatsApp decide qué fechas incluye el lote reciente y puede entregar menos de tres meses.
 
@@ -32,11 +34,11 @@ Si necesitas volver a la sesión original, detén PM2, mueve la carpeta nueva de
 El envío de pendientes queda bloqueado hasta que Baileys reciba `RECENT` al 100 % en modo reciente, o `FULL` al 100 % en modo completo, y pase un minuto sin más lotes ni mensajes antiguos. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. Las líneas `Lote de historial` muestran el rango de fechas y cuántos textos llegaron. Un conteo de cero pendientes por sí solo no confirma que WhatsApp haya enviado los tres meses de historial.
 
 ```bash
-npm run replay-pending -- --dry-run --limit=5
-npm run replay-pending -- --limit=5
+npm run replay-pending -- --dry-run --limit=1
+npm run replay-pending -- --limit=1
 ```
 
-El primer comando muestra los conteos sin contactar a nadie. El segundo envía hasta cinco respuestas por sesión conectada. Tras el primer lote, revisa en WhatsApp que las respuestas sean pertinentes antes de continuar.
+El primer comando muestra los conteos sin contactar a nadie. El segundo envía hasta una respuesta por sesión conectada. Confirma en WhatsApp que llegó al chat esperado y que la respuesta es pertinente antes de ampliar la tanda.
 
 ## Al terminar
 
