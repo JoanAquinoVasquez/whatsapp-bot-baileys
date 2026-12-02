@@ -45,3 +45,5 @@ El primer comando muestra los conteos sin contactar a nadie. El segundo envía h
 Reinicia PM2 con `PENDING_HISTORY_MODE=` y `PENDING_HISTORY_SINCE=` vacíos, `BAILEYS_FULL_HISTORY=false` y el valor habitual de `BAILEYS_SESSIONS`. La cola ya guardada persiste después del reinicio.
 
 Si necesitas reiniciar para reanudar solo lo que ya quedó en la cola de no leídos, conserva la vinculación y usa `PENDING_HISTORY_MODE=resume`, `BAILEYS_FULL_HISTORY=false` y `PENDING_HISTORY_SINCE=`. El bot usa la cola guardada sin solicitar otro historial. Empieza con `npm run replay-pending -- --dry-run --limit=1`.
+
+Cuando la conexión se corta por momentos, `npm run replay-pending -- --limit=1 --wait-connected=60` espera hasta 60 segundos por una sesión conectada y hace un solo intento de enviar la respuesta. Si la sesión nunca conecta, la solicitud vence y la cola queda guardada. Si el resultado de un intento es incierto, revisa WhatsApp antes de repetirlo.

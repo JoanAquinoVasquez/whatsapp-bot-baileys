@@ -44,6 +44,7 @@ class BotInstance {
         this.historyRecoveryMode = recoveryMode === 'resume' || (captureHistory && validRecoveryDate) ? recoveryMode : null;
         this.historyRecoverySince = captureHistory && validRecoveryDate ? Math.floor(recoveryTimestamp / 1000) : null;
         this.isConnected = false;
+        this.lastConnectionClose = null;
         this.isReplayingPending = false;
         this.lidMapFile = path.join(__dirname, `../../lid-map-${sessionId}.json`);
         this._loadMutedUsers();
@@ -338,6 +339,7 @@ class BotInstance {
                 this.isConnected = false;
                 clearTimeout(this.historyRecoveryTimer);
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
+                this.lastConnectionClose = { sessionId: this.sessionId, code: statusCode, at: new Date().toISOString() };
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`Conexión cerrada para la sesión ${this.sessionId}. Código: ${statusCode}. ¿Reconectando?: ${shouldReconnect}`);
                 
@@ -790,7 +792,7 @@ class BotInstance {
         });
     }
 
-    async replayPendingMessages({ dryRun = false, limit } = {}) {
+    async replayPendingMessages({ dryRun = false, limit, connectionDeadline } = {}) {
         const listPending = () => this.pendingMessageQueue.list().filter(item => this.historyRecoveryMode === null || item.unreadRecovery === true);
         const pending = listPending();
         const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
@@ -829,11 +831,19 @@ class BotInstance {
 
         this.isReplayingPending = true;
         result.skipped = pending.length - eligible.length;
+        const connected = () => this.isConnected && Boolean(this.sock);
+        const waitForConnection = async () => {
+            while (!connected() && Date.now() < connectionDeadline) {
+                const remaining = Math.max(0, connectionDeadline - Date.now());
+                await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)));
+            }
+            return connected();
+        };
 
         try {
             for (const item of selected) {
-                if (!this.isConnected) {
-                    result.error = 'La sesión se desconectó durante el envío.';
+                if (!connected() && !(await waitForConnection())) {
+                    result.error = 'La sesión se desconectó antes de enviar. Los pendientes siguen en cola.';
                     break;
                 }
                 const mutedUntil = this.mutedUsers.get(item.cleanId);
@@ -842,6 +852,7 @@ class BotInstance {
                     continue;
                 }
 
+                let attemptedSend = false;
                 try {
                     const destination = item.unreadRecovery
                         ? this._normalizePrivateJid(item.chatId)
@@ -856,16 +867,15 @@ class BotInstance {
                         continue;
                     }
 
+                    if (!connected() && !(await waitForConnection())) {
+                        result.error = 'La sesión se desconectó antes de enviar. Los pendientes siguen en cola.';
+                        break;
+                    }
                     if (!canSend(item) || Date.now() < Number(this.mutedUsers.get(item.cleanId)) ||
                         !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
                         result.skipped++;
                         continue;
                     }
-                    if (!this.isConnected) {
-                        result.error = 'La sesión se desconectó durante el envío.';
-                        break;
-                    }
-
                     const reply = replyData.reply?.trim();
                     if (!reply) {
                         this.pendingMessageQueue.remove(item.id);
@@ -875,6 +885,7 @@ class BotInstance {
                     }
 
                     const formattedReply = reply.replace(/\*\*/g, '*');
+                    attemptedSend = true;
                     const sentMessage = await this.sock.sendMessage(destination, { text: formattedReply });
                     if (item.unreadRecovery && !sentMessage?.key?.id) {
                         throw new Error('Baileys no devolvió el identificador del mensaje enviado.');
@@ -892,6 +903,10 @@ class BotInstance {
                 } catch (error) {
                     result.failed++;
                     console.error(`❌ No se pudo responder el pendiente ${item.id}; se conserva en cola:`, error.message);
+                    if (attemptedSend && connectionDeadline !== undefined) {
+                        result.error = 'El resultado del intento de envío es incierto. Revisa WhatsApp antes de volver a ejecutarlo.';
+                        break;
+                    }
                 }
             }
         } finally {
