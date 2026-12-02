@@ -20,6 +20,19 @@ class BotInstance {
         this.pendingReplies = new Map(); // Mensajes pendientes de ACK para retry
         this.pendingMessageQueue = new PendingMessageQueue(sessionId);
         this.historyUnreadRemaining = new Map();
+        this.historyRecoveryByChat = new Map();
+        this.historyRecoveryReady = false;
+        const recoveryDate = process.env.PENDING_HISTORY_SINCE;
+        const recoveryTimestamp = /^\d{4}-\d{2}-\d{2}$/.test(recoveryDate || '')
+            ? Date.parse(`${recoveryDate}T00:00:00-05:00`)
+            : NaN;
+        const validRecoveryDate = Number.isFinite(recoveryTimestamp) &&
+            new Date(recoveryTimestamp).toISOString().slice(0, 10) === recoveryDate;
+        this.historyRecoverySince = process.env.BAILEYS_FULL_HISTORY === 'true' && validRecoveryDate
+            ? Math.floor(recoveryTimestamp / 1000) : null;
+        if (process.env.BAILEYS_FULL_HISTORY === 'true' && this.historyRecoverySince === null) {
+            console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_SINCE debe ser una fecha válida (AAAA-MM-DD).`);
+        }
         this.isConnected = false;
         this.isReplayingPending = false;
         this.lidMapFile = path.join(__dirname, `../../lid-map-${sessionId}.json`);
@@ -164,21 +177,24 @@ class BotInstance {
             default: makeWASocket,
             useMultiFileAuthState,
             DisconnectReason,
-            fetchLatestBaileysVersion
+            fetchLatestBaileysVersion,
+            Browsers,
+            proto
         } = await import('@whiskeysockets/baileys');
 
         const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
         const { version } = await fetchLatestBaileysVersion();
 
+        const fullHistorySync = this.historyRecoverySince !== null && !this.historyRecoveryReady;
         this.sock = makeWASocket({
             version,
             logger: pino({ level: 'warn' }),
             printQRInTerminal: false,
             auth: state,
-            browser: ["Ubuntu", "Chrome", "20.0.04"],
+            browser: fullHistorySync ? Browsers.macOS('Desktop') : ["Ubuntu", "Chrome", "20.0.04"],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
-            syncFullHistory: false
+            syncFullHistory: fullHistorySync
         });
 
         this.sock.ev.on('creds.update', saveCreds);
@@ -198,12 +214,25 @@ class BotInstance {
         });
 
         // Capturar historial de mensajes (sync inicial)
-        this.sock.ev.on('messaging-history.set', ({ contacts, chats, messages, isLatest }) => {
+        this.sock.ev.on('messaging-history.set', ({ contacts, chats, messages, isLatest, syncType, progress }) => {
             if (contacts && contacts.length) {
                 console.log(`📇 [${this.sessionId}] messaging-history.set: ${contacts.length} contactos`);
                 this._updateLidMapFromContacts(contacts);
             }
-            this._queueUnreadHistoryMessages(chats || [], messages || [], isLatest === true);
+            if (this.historyRecoverySince !== null) {
+                if (this.historyRecoveryReady) return;
+                this._collectRecoveryHistory(messages || []);
+                // Baileys 6.7.23 sets isLatest on the first history notification.
+                if (syncType === proto.HistorySync.HistorySyncType.FULL && progress === 100) {
+                    try {
+                        this._finishRecoveryHistory();
+                    } catch (error) {
+                        console.error(`[${this.sessionId}] No se pudo guardar la recuperación histórica:`, error.message);
+                    }
+                }
+            } else {
+                this._queueUnreadHistoryMessages(chats || [], messages || [], isLatest === true);
+            }
         });
 
         // === RETRY: Detectar error 463 en ACK y reintentar ===
@@ -365,6 +394,93 @@ class BotInstance {
         if (isLatest) this.historyUnreadRemaining.clear();
     }
 
+    _historyChatKey(chatId) {
+        const [user, domain] = chatId.split('@');
+        const number = user.split(':')[0];
+        if (domain === 'lid') {
+            return this.lidToJidMap.get(chatId) || this.lidToJidMap.get(number) || `${number}@lid`;
+        }
+        return domain === 's.whatsapp.net' ? `${number}@${domain}` : chatId;
+    }
+
+    _latestHistoryMessages(messages) {
+        const unique = new Map(messages.map(item => [item.id, item]));
+        return [...unique.values()].sort((a, b) => b.timestamp - a.timestamp).slice(0, 5);
+    }
+
+    _collectRecoveryHistory(messages) {
+        for (const message of messages) {
+            const chatId = message?.key?.remoteJid;
+            if (!chatId || !/@(?:lid|s\.whatsapp\.net)$/.test(chatId)) continue;
+            const timestamp = Number(message.messageTimestamp) || 0;
+            if (!timestamp || timestamp < this.historyRecoverySince) continue;
+
+            const outgoing = message.key.fromMe;
+            if (outgoing && (!message.message || message.message.protocolMessage || message.message.reactionMessage)) continue;
+            const body = message.message?.conversation || message.message?.extendedTextMessage?.text;
+            if (!outgoing && (!body?.trim() || timestamp >= this.botStartTime)) continue;
+
+            const state = this.historyRecoveryByChat.get(chatId) || { latestOutgoing: 0, incoming: [] };
+            if (outgoing) {
+                state.latestOutgoing = Math.max(state.latestOutgoing, timestamp);
+            } else {
+                state.incoming = this._latestHistoryMessages([...state.incoming, {
+                    id: message.key.id || `${timestamp}:${body.slice(0, 1000)}`,
+                    text: body.slice(0, 1000),
+                    timestamp
+                }]);
+            }
+            this.historyRecoveryByChat.set(chatId, state);
+        }
+    }
+
+    _finishRecoveryHistory() {
+        const chatKey = id => this._historyChatKey(id);
+        const chats = new Map();
+        for (const [chatId, state] of this.historyRecoveryByChat) {
+            const key = chatKey(chatId);
+            const combined = chats.get(key) || { latestOutgoing: 0, incoming: [] };
+            combined.latestOutgoing = Math.max(combined.latestOutgoing, state.latestOutgoing);
+            combined.incoming = this._latestHistoryMessages([...combined.incoming, ...state.incoming]);
+            chats.set(key, combined);
+        }
+
+        const recovered = [];
+        const latestOutgoing = new Map();
+        let unresolvedChats = 0;
+        for (const [chatId, state] of chats) {
+            latestOutgoing.set(chatId, state.latestOutgoing);
+            const unanswered = state.incoming.filter(item => item.timestamp > state.latestOutgoing);
+            if (!unanswered.length) continue;
+            if (chatId.endsWith('@lid')) {
+                unresolvedChats++;
+                continue;
+            }
+
+            const cleanId = this._getCleanId(chatId);
+            if (Date.now() < Number(this.mutedUsers.get(cleanId))) continue;
+
+            const [latest, ...older] = unanswered;
+            let text = latest.text;
+            for (const item of older) {
+                if (item.text.length + 1 + text.length > 1000) break;
+                text = `${item.text}\n${text}`;
+            }
+            recovered.push({
+                id: `${chatId}:${latest.id}`,
+                chatId,
+                cleanId,
+                text,
+                timestamp: latest.timestamp
+            });
+        }
+
+        this.pendingMessageQueue.mergeHistory(recovered, latestOutgoing, chatKey);
+        this.historyRecoveryReady = true;
+        this.historyRecoveryByChat.clear();
+        console.log(`📥 Recuperación histórica completada para ${this.sessionId}: ${recovered.length} chat(s) pendientes desde ${process.env.PENDING_HISTORY_SINCE}. Chats sin número resuelto: ${unresolvedChats}.`);
+    }
+
     async _handleMessage(msg, upsertType) {
         if (!msg.message) return;
 
@@ -383,6 +499,21 @@ class BotInstance {
             }
         }
 
+        const timestamp = Number(msg.messageTimestamp) || 0;
+        const beforeStart = timestamp > 0 && timestamp < this.botStartTime;
+        if (this.historyRecoverySince !== null) {
+            if (msg.key.fromMe && !msg.message.protocolMessage && !msg.message.reactionMessage) {
+                if (!this.historyRecoveryReady) this._collectRecoveryHistory([msg]);
+                if (timestamp > 0) this.pendingMessageQueue.removeBeforeTimestamp(chatId, timestamp, id => this._historyChatKey(id));
+            }
+            if (beforeStart) {
+                if (!msg.key.fromMe && upsertType === 'notify' && !this.historyRecoveryReady) {
+                    this._collectRecoveryHistory([msg]);
+                }
+                return;
+            }
+        }
+
         const body = msg.message.conversation || msg.message.extendedTextMessage?.text;
         if (!body) return;
 
@@ -398,7 +529,7 @@ class BotInstance {
 
             const manualReplyTimestamp = Number(msg.messageTimestamp) || 0;
             if (manualReplyTimestamp > 0) {
-                const cleared = this.pendingMessageQueue.removeBeforeTimestamp(chatId, manualReplyTimestamp);
+                const cleared = this.pendingMessageQueue.removeBeforeTimestamp(chatId, manualReplyTimestamp, id => this._historyChatKey(id));
                 if (cleared > 0) {
                     console.log(`🧹 ${cleared} mensaje(s) pendiente(s) retirado(s): ya hubo respuesta manual en ${cleanId}.`);
                 }
@@ -469,8 +600,7 @@ class BotInstance {
 
         // Guardar mensajes recibidos durante la desconexión para responderlos
         // bajo demanda, usando la sesión de WhatsApp que ya está conectada.
-        const timestamp = Number(msg.messageTimestamp) || 0;
-        if (timestamp > 0 && timestamp < this.botStartTime) {
+        if (beforeStart) {
             // `append` puede contener historial antiguo ya visto; solo encolar
             // notificaciones nuevas entregadas mientras el bot estaba apagado.
             if (upsertType !== 'notify') return;
@@ -519,11 +649,16 @@ class BotInstance {
         });
     }
 
-    async replayPendingMessages({ dryRun = false } = {}) {
+    async replayPendingMessages({ dryRun = false, limit } = {}) {
         const pending = this.pendingMessageQueue.list();
-        if (dryRun) {
-            return { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
+        const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
+        if (this.historyRecoverySince !== null && !this.historyRecoveryReady) {
+            return { ...result, error: 'Sincronización histórica en espera. Falta el lote FULL al 100 %.' };
         }
+
+        const eligible = pending.filter(item => !(Date.now() < Number(this.mutedUsers.get(item.cleanId))));
+        const selected = Number.isSafeInteger(limit) && limit > 0 ? eligible.slice(0, limit) : eligible;
+        if (dryRun) return { ...result, selected: selected.length };
 
         if (!this.isConnected || !this.sock) {
             return { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: pending.length, error: 'Sesión de WhatsApp desconectada.' };
@@ -534,12 +669,16 @@ class BotInstance {
         }
 
         this.isReplayingPending = true;
-        const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
+        result.skipped = pending.length - eligible.length;
 
         try {
-            for (const item of pending) {
+            for (const item of selected) {
+                if (!this.isConnected) {
+                    result.error = 'La sesión se desconectó durante el envío.';
+                    break;
+                }
                 const mutedUntil = this.mutedUsers.get(item.cleanId);
-                if (mutedUntil && Date.now() < Number(mutedUntil)) {
+                if (Date.now() < Number(mutedUntil) || !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
                     result.skipped++;
                     continue;
                 }
@@ -550,6 +689,16 @@ class BotInstance {
                         result.failed++;
                         console.error(`❌ No se pudo generar respuesta para pendiente ${item.id}; se conserva en cola.`);
                         continue;
+                    }
+
+                    if (Date.now() < Number(this.mutedUsers.get(item.cleanId)) ||
+                        !this.pendingMessageQueue.list().some(message => message.id === item.id)) {
+                        result.skipped++;
+                        continue;
+                    }
+                    if (!this.isConnected) {
+                        result.error = 'La sesión se desconectó durante el envío.';
+                        break;
                     }
 
                     const reply = replyData.reply?.trim();

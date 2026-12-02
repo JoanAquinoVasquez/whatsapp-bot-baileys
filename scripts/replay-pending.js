@@ -6,6 +6,8 @@ const projectDir = path.join(__dirname, '..');
 const requestDir = path.join(projectDir, '.bot-control', 'requests');
 const responseDir = path.join(projectDir, '.bot-control', 'responses');
 const dryRun = process.argv.includes('--dry-run');
+const limitArg = process.argv.slice(2).find(arg => arg === '--limit' || arg.startsWith('--limit='));
+const limit = limitArg === undefined ? undefined : Number(limitArg.slice('--limit='.length));
 const requestId = randomUUID();
 const requestPath = path.join(requestDir, `${requestId}.json`);
 const responsePath = path.join(responseDir, `${requestId}.json`);
@@ -13,12 +15,16 @@ const responsePath = path.join(responseDir, `${requestId}.json`);
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 async function main() {
+    if (limitArg !== undefined && (!/^--limit=[1-9]\d*$/.test(limitArg) || !Number.isSafeInteger(limit))) {
+        throw new Error('Usa --limit=N con un número entero positivo.');
+    }
     fs.mkdirSync(requestDir, { recursive: true });
     fs.mkdirSync(responseDir, { recursive: true });
     fs.writeFileSync(requestPath, JSON.stringify({
         id: requestId,
         command: 'replay-pending',
         dryRun,
+        limit,
         createdAt: new Date().toISOString()
     }));
 
@@ -35,7 +41,8 @@ async function main() {
             for (const session of response.sessions || []) {
                 console.log(
                     `${session.sessionId}: pendientes=${session.pending}, enviados=${session.sent}, ` +
-                    `omitidos=${session.skipped}, fallidos=${session.failed}, restantes=${session.remaining ?? session.pending}`
+                    `omitidos=${session.skipped}, fallidos=${session.failed}, restantes=${session.remaining ?? session.pending}` +
+                    (session.selected === undefined ? '' : `, seleccionados=${session.selected}`)
                 );
                 if (session.error) console.error(`  ${session.error}`);
             }

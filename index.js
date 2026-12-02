@@ -14,6 +14,9 @@ const tokens = {
     'session-1': process.env.FIRST_NUMBER,
     'session-2': process.env.SECOND_NUMBER
 };
+const configuredSessions = process.env.BAILEYS_SESSIONS
+    ? new Set(process.env.BAILEYS_SESSIONS.split(',').map(id => id.trim()).filter(Boolean))
+    : null;
 
 // 2. Punto de entrada (Inicie el bot)
 const botStartTime = Math.floor(Date.now() / 1000);
@@ -32,6 +35,7 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
 // Iniciamos cada bot independientemente
 (async () => {
     for (const [sessionId, number] of Object.entries(tokens)) {
+        if (configuredSessions && !configuredSessions.has(sessionId)) continue;
         const bot = new BotInstance(sessionId, number, apiService, botStartTime);
         botInstances.set(sessionId, bot);
         await bot.initialize();
@@ -63,7 +67,7 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                 const allBots = [...botInstances.values()];
                 const activeBots = allBots.filter(bot => bot.isConnected);
                 const sessions = await Promise.all(
-                    activeBots.map(bot => bot.replayPendingMessages({ dryRun: request.dryRun === true }))
+                    activeBots.map(bot => bot.replayPendingMessages({ dryRun: request.dryRun === true, limit: request.limit }))
                 );
                 const responsePath = path.join(responseDir, `${request.id}.json`);
                 const tempPath = `${responsePath}.${process.pid}.tmp`;
@@ -74,7 +78,7 @@ console.log('🚀 Iniciando orquestador de bots de WhatsApp (BAILEYS EDITION)...
                     disconnectedSessions: allBots.filter(bot => !bot.isConnected).map(bot => bot.sessionId)
                 }));
                 fs.renameSync(tempPath, responsePath);
-                fs.unlinkSync(requestPath);
+                fs.rmSync(requestPath, { force: true });
             }
         } catch (error) {
             console.error('Error procesando la solicitud para mensajes pendientes:', error.message);

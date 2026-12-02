@@ -26,16 +26,30 @@ class PendingMessageQueue {
         return true;
     }
 
+    mergeHistory(recovered, latestOutgoing, chatKey) {
+        const recoveredByChat = new Map(recovered.map(item => [chatKey(item.chatId), item]));
+        const current = this.list();
+        const remaining = current.filter(item => {
+            const key = chatKey(item.chatId);
+            const cutoff = Math.max(latestOutgoing.get(key) || 0, recoveredByChat.get(key)?.timestamp || 0);
+            return !cutoff || Number(item.timestamp) > cutoff;
+        });
+        const queuedAt = new Date().toISOString();
+        remaining.push(...recovered.map(item => ({ ...item, queuedAt })));
+        if (recovered.length || remaining.length !== current.length) this._write(remaining);
+    }
+
     remove(id) {
         const messages = this.list();
         const remaining = messages.filter(message => message.id !== id);
         if (remaining.length !== messages.length) this._write(remaining);
     }
 
-    removeBeforeTimestamp(chatId, timestamp) {
+    removeBeforeTimestamp(chatId, timestamp, chatKey = id => id) {
         const messages = this.list();
+        const key = chatKey(chatId);
         const remaining = messages.filter(message =>
-            message.chatId !== chatId || Number(message.timestamp) > timestamp
+            chatKey(message.chatId) !== key || Number(message.timestamp) > timestamp
         );
         const removed = messages.length - remaining.length;
         if (removed > 0) this._write(remaining);
