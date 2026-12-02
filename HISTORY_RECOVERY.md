@@ -4,7 +4,7 @@ El comando `replay-pending` solo responde mensajes que ya estén guardados en `p
 
 ## Alcance
 
-El modo de recuperación agrupa hasta cinco mensajes de texto por chat, desde `PENDING_HISTORY_SINCE` hasta el arranque del bot. Solo prepara una respuesta por chat si el historial recibido no muestra un mensaje saliente posterior. Excluye grupos, estados, chats silenciados e identificadores sin número de teléfono resuelto.
+El modo de recuperación usa el conteo de mensajes no leídos que WhatsApp envía con cada chat. Dentro de ese conteo revisa hasta cinco mensajes entrantes recientes, agrupa los textos desde `PENDING_HISTORY_SINCE` hasta el arranque del bot y prepara una respuesta por chat si no hubo una salida posterior. Excluye grupos, estados, chats silenciados e identificadores sin número de teléfono resuelto. Una marca manual de «no leído» sin un conteo positivo no basta para preparar una respuesta.
 
 La fecha limita lo que se guarda, pero WhatsApp/Baileys puede transferir más historial durante la sincronización. El historial completo puede consumir mucha memoria y el servidor ya presentó errores de memoria, así que conviene hacerlo solo en `session-1` y vigilar los logs y la memoria.
 
@@ -28,7 +28,7 @@ Sube la versión de `BotInstance.js` que usa Ubuntu Desktop antes de repetir la 
 
 Si necesitas volver a la sesión original, detén PM2, mueve la carpeta nueva de sesión a otro nombre y devuelve `sessions/session-1.backup-historial` a `sessions/session-1`. Arranca con el historial completo desactivado. La cola está fuera del directorio de credenciales.
 
-El envío de pendientes queda bloqueado en este modo hasta que Baileys reciba un lote `FULL` al 100 %. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. WhatsApp puede entregar menos de tres meses de historial.
+El envío de pendientes queda bloqueado hasta que Baileys reciba un lote `FULL` al 100 % y pase un minuto sin más lotes ni mensajes antiguos. Busca `Recuperación histórica completada` en los logs y revisa el conteo antes de hacer una prueba. Las líneas `Lote de historial` muestran el rango de fechas y cuántos textos llegaron. Un conteo de cero pendientes por sí solo no confirma que WhatsApp haya enviado los tres meses de historial.
 
 ```bash
 npm run replay-pending -- --dry-run --limit=5

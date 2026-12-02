@@ -30,6 +30,7 @@ class PendingMessageQueue {
         const recoveredByChat = new Map(recovered.map(item => [chatKey(item.chatId), item]));
         const current = this.list();
         const remaining = current.filter(item => {
+            if (item.unreadRecovery === true) return false;
             const key = chatKey(item.chatId);
             const cutoff = Math.max(latestOutgoing.get(key) || 0, recoveredByChat.get(key)?.timestamp || 0);
             return !cutoff || Number(item.timestamp) > cutoff;
@@ -37,6 +38,13 @@ class PendingMessageQueue {
         const queuedAt = new Date().toISOString();
         remaining.push(...recovered.map(item => ({ ...item, queuedAt })));
         if (recovered.length || remaining.length !== current.length) this._write(remaining);
+    }
+
+    removeReadHistoryChats(chatIds, chatKey) {
+        const keys = new Set(chatIds.map(chatKey));
+        const messages = this.list();
+        const remaining = messages.filter(item => item.unreadRecovery !== true || !keys.has(chatKey(item.chatId)));
+        if (remaining.length !== messages.length) this._write(remaining);
     }
 
     remove(id) {
