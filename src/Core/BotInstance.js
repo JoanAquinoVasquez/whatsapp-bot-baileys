@@ -29,19 +29,20 @@ class BotInstance {
         this.historyRecoveryTargetReceived = false;
         this.historyRecoveryTimer = null;
         const recoveryMode = process.env.PENDING_HISTORY_MODE || (process.env.BAILEYS_FULL_HISTORY === 'true' ? 'full' : null);
+        const captureHistory = recoveryMode === 'recent' || recoveryMode === 'full';
         const recoveryDate = process.env.PENDING_HISTORY_SINCE;
         const recoveryTimestamp = /^\d{4}-\d{2}-\d{2}$/.test(recoveryDate || '')
             ? Date.parse(`${recoveryDate}T00:00:00-05:00`)
             : NaN;
         const validRecoveryDate = Number.isFinite(recoveryTimestamp) &&
             new Date(recoveryTimestamp).toISOString().slice(0, 10) === recoveryDate;
-        if (recoveryMode && recoveryMode !== 'full' && recoveryMode !== 'recent') {
-            console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_MODE debe ser recent o full.`);
-        } else if (recoveryMode && !validRecoveryDate) {
+        if (recoveryMode && !captureHistory && recoveryMode !== 'resume') {
+            console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_MODE debe ser recent, full o resume.`);
+        } else if (captureHistory && !validRecoveryDate) {
             console.warn(`[${sessionId}] Recuperación histórica desactivada: PENDING_HISTORY_SINCE debe ser una fecha válida (AAAA-MM-DD).`);
         }
-        this.historyRecoveryMode = validRecoveryDate && (recoveryMode === 'recent' || recoveryMode === 'full') ? recoveryMode : null;
-        this.historyRecoverySince = this.historyRecoveryMode ? Math.floor(recoveryTimestamp / 1000) : null;
+        this.historyRecoveryMode = recoveryMode === 'resume' || (captureHistory && validRecoveryDate) ? recoveryMode : null;
+        this.historyRecoverySince = captureHistory && validRecoveryDate ? Math.floor(recoveryTimestamp / 1000) : null;
         this.isConnected = false;
         this.isReplayingPending = false;
         this.lidMapFile = path.join(__dirname, `../../lid-map-${sessionId}.json`);
@@ -213,8 +214,11 @@ class BotInstance {
             defaultQueryTimeoutMs: 60000,
             syncFullHistory: fullHistorySync,
             // This runs before Baileys downloads or decompresses the batch.
-            shouldSyncHistoryMessage: ({ syncType }) => this.historyRecoveryMode !== 'recent' ||
-                syncType !== proto.Message.HistorySyncNotification.HistorySyncType.FULL
+            shouldSyncHistoryMessage: ({ syncType }) => {
+                if (this.historyRecoveryMode === 'resume') return false;
+                return this.historyRecoveryMode !== 'recent' ||
+                    syncType !== proto.Message.HistorySyncNotification.HistorySyncType.FULL;
+            }
         });
 
         this.sock.ev.on('creds.update', saveCreds);
@@ -787,7 +791,7 @@ class BotInstance {
     }
 
     async replayPendingMessages({ dryRun = false, limit } = {}) {
-        const listPending = () => this.pendingMessageQueue.list().filter(item => this.historyRecoverySince === null || item.unreadRecovery === true);
+        const listPending = () => this.pendingMessageQueue.list().filter(item => this.historyRecoveryMode === null || item.unreadRecovery === true);
         const pending = listPending();
         const result = { sessionId: this.sessionId, pending: pending.length, sent: 0, skipped: 0, failed: 0 };
         if (this.historyRecoverySince !== null && !this.historyRecoveryReady) {
@@ -802,7 +806,10 @@ class BotInstance {
             const destination = this._normalizePrivateJid(item.chatId);
             if (!destination) return false;
             if (!destination.endsWith('@lid')) return true;
-            return this._normalizePrivateJid(this.sock?.user?.lid)?.endsWith('@lid') === true;
+            // Baileys replaces creds.me after login; sock.user can keep the pre-login object.
+            const ownLid = this.sock?.authState?.creds?.me?.lid;
+            // The v6 sender takes the numeric portion before ':' when constructing its device JIDs.
+            return typeof ownLid === 'string' && /^\d+(?::\d+(?:@lid)?)?$/.test(ownLid);
         };
         const routable = pending.filter(canSend);
         if (routable.length < pending.length) {

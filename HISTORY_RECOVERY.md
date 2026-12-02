@@ -43,3 +43,5 @@ El primer comando muestra los conteos sin contactar a nadie. El segundo envía h
 ## Al terminar
 
 Reinicia PM2 con `PENDING_HISTORY_MODE=` y `PENDING_HISTORY_SINCE=` vacíos, `BAILEYS_FULL_HISTORY=false` y el valor habitual de `BAILEYS_SESSIONS`. La cola ya guardada persiste después del reinicio.
+
+Si necesitas reiniciar para reanudar solo lo que ya quedó en la cola de no leídos, conserva la vinculación y usa `PENDING_HISTORY_MODE=resume`, `BAILEYS_FULL_HISTORY=false` y `PENDING_HISTORY_SINCE=`. El bot usa la cola guardada sin solicitar otro historial. Empieza con `npm run replay-pending -- --dry-run --limit=1`.
